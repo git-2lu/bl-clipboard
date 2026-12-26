@@ -8,100 +8,125 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-PEER_MAC = os.getenv("PEER_BT_MAC")
-CHANNEL = int(os.getenv("BT_CHANNEL", 4))
+# Sanitize MAC address (strip quotes/spaces and convert hyphens to colons)
+RAW_MAC = os.getenv("PEER_BT_MAC", "").strip().strip('"').strip("'")
+PEER_MAC = RAW_MAC.replace("-", ":").upper()
+CHANNEL = int(os.getenv("BT_CHANNEL", 22))
 
-# Shared state to prevent infinite copy-paste loops
 last_clipboard_text = ""
 state_lock = threading.Lock()
+active_conn = None
+conn_lock = threading.Lock()
 
+def set_active_conn(sock):
+    global active_conn
+    with conn_lock:
+        if active_conn and active_conn is not sock:
+            try:
+                active_conn.close()
+            except Exception:
+                pass
+        active_conn = sock
 
-def send_text_to_peer(text: str):
-    """Connects to the peer's RFCOMM socket and sends length-prefixed UTF-8 text."""
-    if not PEER_MAC:
-        print("[Error] PEER_BT_MAC not set in .env")
-        return
-
-    sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
-    sock.settimeout(5.0)
-    try:
-        sock.connect((PEER_MAC, CHANNEL))
-        data = text.encode("utf-8")
-        # Pack the payload length as a 4-byte unsigned integer (network byte order)
-        header = struct.pack("!I", len(data))
-        sock.sendall(header + data)
-        print(f"[Sent] {len(data)} bytes -> {PEER_MAC}")
-    except Exception as e:
-        print(f"[Send Failed] Could not reach peer ({PEER_MAC}): {e}")
-    finally:
-        sock.close()
-
+def get_active_conn():
+    with conn_lock:
+        return active_conn
 
 def recv_exact(sock: socket.socket, num_bytes: int) -> bytes:
-    """Helper to ensure exact byte count is read from the stream."""
     buf = bytearray()
     while len(buf) < num_bytes:
         chunk = sock.recv(num_bytes - len(buf))
         if not chunk:
-            raise ConnectionError("Socket closed prematurely")
+            raise ConnectionError("Peer disconnected")
         buf.extend(chunk)
     return bytes(buf)
 
-
-def server_listener():
-    """Listens for incoming clipboard data on the default local Bluetooth adapter."""
+def handle_connection(sock: socket.socket, peer_addr: str):
+    """Continuously listens for incoming clipboard text over the open connection."""
     global last_clipboard_text
+    print(f"[Connected] Active bidirectional link established with {peer_addr}!")
+    set_active_conn(sock)
 
+    try:
+        while True:
+            header = recv_exact(sock, 4)
+            msg_len = struct.unpack("!I", header)[0]
+            payload = recv_exact(sock, msg_len).decode("utf-8")
+
+            with state_lock:
+                last_clipboard_text = payload
+                pyperclip.copy(payload)
+
+            print(f"[Received] {msg_len} bytes")
+    except Exception as e:
+        print(f"[Disconnected] Link closed ({e})")
+    finally:
+        with conn_lock:
+            if active_conn is sock:
+                active_conn = None
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+def server_loop():
+    """Accepts incoming persistent connection from peer."""
     server_sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
     try:
-        # "00:00:00:00:00:00" automatically binds to the local Bluetooth adapter
         server_sock.bind(("00:00:00:00:00:00", CHANNEL))
         server_sock.listen(1)
-        print(f"[Listening] Ready on local Bluetooth adapter (Channel {CHANNEL})...")
+        print(f"[Listening] Waiting on channel {CHANNEL}...")
     except Exception as e:
-        print(f"[Fatal] Could not bind to Bluetooth adapter: {e}")
+        print(f"[Fatal] Could not bind Bluetooth adapter: {e}")
         os._exit(1)
 
     while True:
         try:
             client_sock, addr = server_sock.accept()
-            with client_sock:
-                # Read 4-byte length header
-                header = recv_exact(client_sock, 4)
-                msg_len = struct.unpack("!I", header)[0]
-
-                # Read exact text payload
-                payload = recv_exact(client_sock, msg_len).decode("utf-8")
-
-                # Update local clipboard safely without triggering the sender loop
-                with state_lock:
-                    last_clipboard_text = payload
-                    pyperclip.copy(payload)
-
-                print(f"[Received] {msg_len} bytes from {addr[0]}")
+            if get_active_conn() is None:
+                threading.Thread(
+                    target=handle_connection, args=(client_sock, addr[0]), daemon=True
+                ).start()
+            else:
+                client_sock.close()
         except Exception as e:
-            print(f"[Receive Error] {e}")
+            print(f"[Accept Error] {e}")
+            time.sleep(2)
 
+def client_connector_loop():
+    """Maintains outgoing persistent connection if not already connected."""
+    while True:
+        if get_active_conn() is None:
+            sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+            sock.settimeout(5.0)
+            try:
+                sock.connect((PEER_MAC, CHANNEL))
+                sock.settimeout(None)  # Switch to blocking mode once connected
+                threading.Thread(
+                    target=handle_connection, args=(sock, PEER_MAC), daemon=True
+                ).start()
+            except Exception as e:
+                sock.close()
+                print(f"[Connecting...] Waiting for {PEER_MAC} ({e})")
+        time.sleep(4)
 
 def watch_local_clipboard():
-    """Polls local clipboard for changes and pushes only newly copied text."""
+    """Watches local clipboard and sends new text over the persistent socket."""
     global last_clipboard_text
 
-    # Initialize with current clipboard content so we don't send old data on startup
+    # Verify pyperclip works on startup
     try:
         with state_lock:
             last_clipboard_text = pyperclip.paste()
-    except Exception:
-        last_clipboard_text = ""
-
-    print("[Watcher] Monitoring local clipboard for new copies...")
+        print("[Clipboard] Backend initialized successfully.")
+    except Exception as e:
+        print(f"[Clipboard Error] Cannot read clipboard (install wl-clipboard/xclip on Linux): {e}")
 
     while True:
-        time.sleep(0.4)
+        time.sleep(0.3)
         try:
             current_text = pyperclip.paste()
         except Exception:
-            # Clipboard might be temporarily locked by another app or contain non-text (images/files)
             continue
 
         if not current_text:
@@ -114,19 +139,29 @@ def watch_local_clipboard():
                 should_send = True
 
         if should_send:
-            # Run send in a separate thread so network timeouts don't block clipboard polling
-            threading.Thread(target=send_text_to_peer, args=(current_text,), daemon=True).start()
-
+            conn = get_active_conn()
+            if conn:
+                try:
+                    data = current_text.encode("utf-8")
+                    header = struct.pack("!I", len(data))
+                    conn.sendall(header + data)
+                    print(f"[Sent] {len(data)} bytes")
+                except Exception as e:
+                    print(f"[Send Error] {e}")
+            else:
+                print("[Skipped] Copied new text, but peer is not connected yet.")
 
 if __name__ == "__main__":
-    if not PEER_MAC:
-        print("Please configure PEER_BT_MAC in your .env file.")
+    if len(PEER_MAC) != 17:
+        print(f"[Config Error] Invalid PEER_BT_MAC: '{PEER_MAC}'. Expected format AA:BB:CC:11:22:33")
         exit(1)
 
-    listener_thread = threading.Thread(target=server_listener, daemon=True)
-    listener_thread.start()
+    print(f"[Config] Target Peer: {PEER_MAC} | Channel: {CHANNEL}")
+
+    threading.Thread(target=server_loop, daemon=True).start()
+    threading.Thread(target=client_connector_loop, daemon=True).start()
 
     try:
         watch_local_clipboard()
     except KeyboardInterrupt:
-        print("\nExiting clipboard sync.")
+        print("\nExiting.")
